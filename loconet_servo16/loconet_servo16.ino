@@ -11,6 +11,12 @@
 // Port 1..SERVO_PORTS sind Servo-Ports, sobald für sie Pos1/Pos2/V gesetzt sind, sonst normale
 // Ein-/Ausgänge (Spule, Melder).
 // SERVO_PORTS auf 0 setzen = Verhalten wie der Sketch ohne Servos.
+//
+// RailCom-Module (https://github.com/Boomer-54/pico-loconet-railcom, Ordner modul/):
+// Ein Port aus RAILCOM_PORTS liest statt eines Servos ein RailCom-Modul am Servostecker
+// (Signal/+5V/GND, 9600 Baud "R:<lok>:<belegt>") und meldet belegt/frei (OPC_INPUT_REP) und
+// die Lokadresse (OPC_MULTI_SENSE) auf der Adresse, die im GCA50-Dialog für den Port als
+// Eingang eingestellt ist.
 #include <Arduino.h>
 #include <EEPROM.h>
 #include <math.h>
@@ -18,6 +24,9 @@
 #include "hardware/gpio.h"
 #include "hardware/clocks.h"
 #include "hardware/uart.h"
+#include <SerialPIO.h>
+#include "modul_protokoll.h"
+#include "transponder.h"
 
 // ===================== Pins =====================
 #define TXPin 0
@@ -32,6 +41,25 @@ const uint8_t pinMap[NPORTS] = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 
 // Ports 1..SERVO_PORTS können Servo-Ports sein (höchstens 16), je nach Konfiguration.
 const uint8_t SERVO_PORTS = 16;
+
+// ===================== RailCom-Module =====================
+// Ports (1..16), an denen ein RailCom-Modul steckt, höchstens 8. Leer = keine RailCom-Ports.
+// Beispiel für die letzten vier Ports: { 13, 14, 15, 16 }
+// Diese Ports im GCA50-Dialog als Eingang (Blockmelder) mit der Melderadresse des Abschnitts
+// einrichten. Ein RailCom-Port ist nie Servo, Ausgang oder normaler Eingang.
+const uint8_t RAILCOM_PORTS[] = {};
+const uint8_t RAILCOM_ANZAHL = sizeof(RAILCOM_PORTS);
+static_assert(RAILCOM_ANZAHL <= 8, "höchstens 8 RailCom-Ports (PIO-Zustandsmaschinen)");
+
+// Index in RAILCOM_PORTS oder -1
+int8_t railcomIndex(uint8_t n) {
+  for (uint8_t i = 0; i < RAILCOM_ANZAHL; i++)
+    if (RAILCOM_PORTS[i] == n + 1) return (int8_t)i;
+  return -1;
+}
+bool isRailComPort(uint8_t n) {
+  return railcomIndex(n) >= 0;
+}
 
 // Eingang aktiv = Pin gegen GND gezogen (INPUT_PULLUP), wie im Referenz-Sketch.
 // Zeigt Rocrail "belegt/frei" vertauscht, hier auf false setzen.
@@ -61,7 +89,7 @@ const uint16_t SERVO_TRAVEL_MS[6] = { 0, 1000, 2000, 4000, 7000, 10000 };
 // SV0 = Version, SV1 = Adresse, SV2 = Subadresse,
 // SV3..SV50 = 16 Ports x (config, value1, value2)
 uint8_t sv[256];
-const uint8_t FW_VERSION = 201;
+const uint8_t FW_VERSION = 202;
 const uint8_t MAGIC = 0xA5;
 bool svDirty = false;
 uint32_t svDirtyMs = 0;
@@ -343,7 +371,7 @@ bool servoConfigured(uint8_t n) {
 // Port 1..SERVO_PORTS arbeitet als Servo, wenn für ihn Pos1/Pos2/V gesetzt sind.
 // Sonst ist er ein normaler Ein-/Ausgang bzw. Spulenausgang.
 bool isServoPort(uint8_t n) {
-  return n < SERVO_PORTS && servoConfigured(n);
+  return n < SERVO_PORTS && servoConfigured(n) && !isRailComPort(n);
 }
 
 float servoTargetUs(uint8_t n, bool pos1) {
@@ -402,6 +430,7 @@ void portsInit() {
     pulseEnd[n] = 0;
     inpTimer[n] = millis();
     portAddr[n] = 0;
+    if (isRailComPort(n)) continue;  // Pin gehört der PIO (RailCom-Empfang)
     if (isServoPort(n)) {  // Servo-Port: nur die Adresse übernehmen, die Impulse kommen vom PWM
       if (isUsed(n)) portAddr[n] = ((((uint16_t)PORT_V2(n) & 0x0F) << 7) | (PORT_V1(n) & 0x7F)) + 1;
       servoPinToPwm(n);  // Pin bleibt LOW, solange der Servo nicht läuft
@@ -442,7 +471,7 @@ void sendInput(uint8_t n, bool pinHigh) {
 
 void inputsScan() {
   for (uint8_t n = 0; n < NPORTS; n++) {
-    if (isServoPort(n) || isOutput(n) || !isUsed(n)) continue;
+    if (isRailComPort(n) || isServoPort(n) || isOutput(n) || !isUsed(n)) continue;
     bool pin = digitalRead(pinMap[n]);
     if (pin == lastPin[n]) {
       inpTimer[n] = millis();
@@ -461,7 +490,7 @@ void inputsScan() {
 
 void reportAllInputs() {
   for (uint8_t n = 0; n < NPORTS; n++) {
-    if (isServoPort(n) || isOutput(n) || !isUsed(n)) continue;
+    if (isRailComPort(n) || isServoPort(n) || isOutput(n) || !isUsed(n)) continue;
     sendInput(n, digitalRead(pinMap[n]));
   }
 }
@@ -489,7 +518,7 @@ void handleSwitchReq(const uint8_t *m) {
   if (servoHit || servoCmd) return;  // Servo-Befehl ohne passenden Servo wird nicht als Spule behandelt
 
   for (uint8_t n = 0; n < NPORTS; n++) {
-    if (isServoPort(n) || !isOutput(n) || portAddr[n] != addr) continue;
+    if (isRailComPort(n) || isServoPort(n) || !isOutput(n) || portAddr[n] != addr) continue;
     uint8_t cfg = PORT_CFG(n);
     uint8_t portDir = (PORT_V2(n) >> 5) & 1;
     uint8_t pin = pinMap[n];
@@ -518,6 +547,82 @@ void pulseService() {
       digitalWrite(pinMap[n], LOW);
       pulseEnd[n] = 0;
     }
+  }
+}
+
+// ===================== RailCom-Module =====================
+SerialPIO *rcRx[8];
+ModulEmpfang rcEmpfang[8];
+uint16_t rcLok[8];      // an Rocrail gemeldete Lok, 0 = keine
+bool rcBelegt[8];       // an Rocrail gemeldet
+
+// Melderadresse (1-basiert) aus der Eingangs-Konfiguration des Ports, wie OPC_INPUT_REP sie bildet
+uint16_t sensorAddr(uint8_t n) {
+  return ((((uint16_t)PORT_V2(n) & 0x0F) << 8) | ((PORT_V1(n) & 0x7F) << 1) | ((PORT_V2(n) >> 5) & 1)) + 1;
+}
+
+void railcomSendBelegt(uint8_t n, bool belegt) {
+  uint8_t m[4];
+  m[0] = 0xB2;  // OPC_INPUT_REP
+  m[1] = PORT_V1(n) & 0x7F;
+  m[2] = (PORT_V2(n) & 0x7F & ~0x10) | (belegt ? 0x10 : 0);
+  m[3] = lnChecksum(m, 3);
+  lnQueue(m, 4);
+}
+
+void railcomSendLok(uint8_t n, uint16_t lok, bool da) {
+  uint8_t m[LN_TRANSPONDER_LEN];
+  buildTransponder(m, sensorAddr(n), lok, da);
+  m[LN_TRANSPONDER_LEN - 1] = lnChecksum(m, LN_TRANSPONDER_LEN - 1);
+  lnQueue(m, LN_TRANSPONDER_LEN);
+  Serial.printf("RailCom Port %u (Melder %u): Lok %u %s\n", n + 1, sensorAddr(n), lok, da ? "erkannt" : "weg");
+}
+
+void railcomInit() {
+  for (uint8_t i = 0; i < RAILCOM_ANZAHL; i++) {
+    uint8_t n = RAILCOM_PORTS[i] - 1;
+    rcRx[i] = new SerialPIO(NOPIN, pinMap[n], 64);
+    rcRx[i]->begin(9600);
+    // Der PC817 im Modul zieht die Leitung nur nach GND. Ruhepegel High kommt vom Pull-up,
+    // SerialPIO schaltet den Pin aber auf INPUT ohne Pull-up.
+    gpio_pull_up(pinMap[n]);
+    Serial.printf("Port %2u  GPIO%-2u  RailCom-Modul, Melder %u%s\n", n + 1, pinMap[n], sensorAddr(n),
+                  isUsed(n) ? "" : "  (im GCA50-Dialog noch als Eingang einrichten!)");
+  }
+}
+
+void railcomService() {
+  uint32_t jetzt = millis();
+  for (uint8_t i = 0; i < RAILCOM_ANZAHL; i++) {
+    uint8_t n = RAILCOM_PORTS[i] - 1;
+    while (rcRx[i]->available()) rcEmpfang[i].zeichen((char)rcRx[i]->read(), jetzt);
+    rcEmpfang[i].pruefen(jetzt);
+    if (!isUsed(n)) continue;  // ohne Melderadresse nichts melden
+
+    uint16_t lok = rcEmpfang[i].lok();
+    if (lok != rcLok[i]) {
+      if (rcLok[i]) railcomSendLok(n, rcLok[i], false);
+      if (lok && !rcBelegt[i]) {  // erst belegt, dann die Lok: so ordnet Rocrail sie dem Block zu
+        rcBelegt[i] = true;
+        railcomSendBelegt(n, true);
+      }
+      if (lok) railcomSendLok(n, lok, true);
+      rcLok[i] = lok;
+    }
+    bool belegt = rcEmpfang[i].belegt() || lok;
+    if (belegt != rcBelegt[i]) {
+      rcBelegt[i] = belegt;
+      railcomSendBelegt(n, belegt);
+    }
+  }
+}
+
+void railcomReportAll() {
+  for (uint8_t i = 0; i < RAILCOM_ANZAHL; i++) {
+    uint8_t n = RAILCOM_PORTS[i] - 1;
+    if (!isUsed(n)) continue;
+    railcomSendBelegt(n, rcBelegt[i]);
+    if (rcLok[i]) railcomSendLok(n, rcLok[i], true);
   }
 }
 
@@ -593,8 +698,10 @@ void setup() {
   Serial.println("Servo-PWM bereit");
 
   portsInit();
+  railcomInit();
   Serial.printf("GCA50-Emulator bereit, Modul %u/%u, Version %u\n", sv[1], sv[2], sv[0]);
   for (uint8_t n = 0; n < NPORTS; n++) {
+    if (isRailComPort(n)) continue;  // schon von railcomInit() ausgegeben
     if (isServoPort(n)) {
       Serial.printf("Port %2u  GPIO%-2u  Servo  Adresse %u  Pos1=%u Pos2=%u V=%u (SV%u..%u)\n", n + 1,
                     pinMap[n], portAddr[n], SRV_POS1(n), SRV_POS2(n), SRV_V(n),
@@ -628,10 +735,12 @@ void loop() {
         break;
       case 0x83:  // Gleisspannung an: Eingangszustände melden
         reportAllInputs();
+        railcomReportAll();
         break;
     }
   }
   inputsScan();
+  railcomService();
   pulseService();
   servoService();
   lnTxService();
