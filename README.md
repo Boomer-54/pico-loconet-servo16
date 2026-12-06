@@ -54,20 +54,20 @@ GPIO 2–17 belegen alle 16 PWM-Kanäle des RP2040 genau einmal, deshalb können
 
 Statt eines Servos kann an einem Port ein **RailCom-Modul** stecken ([pico-loconet-railcom](https://github.com/Boomer-54/pico-loconet-railcom), Ordner `modul/`). Das Modul liest RailCom im Gleisabschnitt selbst und meldet über den Servostecker (Signal / +5V / GND) die Lokadresse und ob der Abschnitt belegt ist.
 
-1. Im Sketch die Ports eintragen, höchstens 8:
-   ```cpp
-   const uint8_t RAILCOM_PORTS[] = { 13, 14, 15, 16 };
-   ```
-2. Diese Ports im **GCA50-Dialog als Eingang (Blockmelder)** mit der Melderadresse des Abschnitts einrichten.
-3. Auf dieser Adresse meldet der Pico dann:
+Einrichten in Rocrail, ohne den Sketch zu ändern (ab Version 203):
+
+1. Im **LocoIO-Dialog**, Reiter **OPC**, den Port wählen, **Opcode 208** eintragen (Argument 1 und 2 egal) und auf **Set** klicken. 208 ist der Code der Transpondermeldung. Höchstens 8 RailCom-Ports.
+2. Den Port im **GCA50-Dialog als Eingang (Blockmelder)** mit der Melderadresse des Abschnitts einrichten.
+3. Der Pico speichert die Einstellung und **startet von selbst neu**, wenn sich die RailCom-Ports geändert haben. Im seriellen Monitor erscheint dann `Port 16  GPIO17  RailCom-Modul, Melder …`.
+4. Auf der Melderadresse meldet der Pico:
    - **belegt/frei** (`OPC_INPUT_REP`)
    - die **Lokadresse** als Transpondermeldung (`OPC_MULTI_SENSE`). Damit zeigt Rocrail die Lok im Block an.
 
-Ein RailCom-Port ist nie Servo, Ausgang oder normaler Eingang. Ist die Liste leer, verhält sich die Firmware wie bisher.
+Zum Abschalten im Reiter OPC wieder **Opcode 0** setzen. Wer lieber den Sketch ändert, kann Ports zusätzlich fest eintragen: `const uint8_t RAILCOM_PORTS[] = { 13, 14, 15, 16 };`
+
+Ein RailCom-Port ist nie Servo, Ausgang oder normaler Eingang. Ohne RailCom-Ports verhält sich die Firmware wie bisher.
 
 Der Pico schaltet an RailCom-Ports den internen Pull-up ein, weil der Optokoppler im Modul die Leitung nur nach GND zieht.
-
-**Fertige Datei für ein Modul an Port 16:** `loconet_servo16_v202_railcom16.uf2` (hier im Repo). Port 16 danach im GCA50-Dialog als Eingang mit der Melderadresse des Abschnitts einrichten. Für andere Ports die Liste im Sketch anpassen und selbst kompilieren.
 
 Getestet: RailCom-Modul (Platine v1) an Port 16, YaMoRC YD7001, Rocrail zeigt die Lok im Block an.
 
@@ -78,7 +78,7 @@ Getestet: RailCom-Modul (Platine v1) an Port 16, YaMoRC YD7001, Rocrail zeigt di
 
 ## Software installieren
 
-**Ohne Arduino-IDE:** Die fertige Datei `loconet_servo16_v202.uf2` liegt hier im Repo (ohne RailCom-Ports), ältere Versionen unter [Releases](../../releases/latest). BOOTSEL am Pico gedrückt halten, USB einstecken und die Datei auf das Laufwerk **RPI-RP2** ziehen.
+**Ohne Arduino-IDE:** Die fertige Datei `loconet_servo16_v203.uf2` liegt hier im Repo, ältere Versionen unter [Releases](../../releases/latest). BOOTSEL am Pico gedrückt halten, USB einstecken und die Datei auf das Laufwerk **RPI-RP2** ziehen.
 
 **Mit Arduino-IDE:**
 
