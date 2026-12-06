@@ -13,7 +13,8 @@
 // SERVO_PORTS auf 0 setzen = Verhalten wie der Sketch ohne Servos.
 //
 // RailCom-Module (https://github.com/Boomer-54/pico-loconet-railcom, Ordner modul/):
-// Ein Port aus RAILCOM_PORTS liest statt eines Servos ein RailCom-Modul am Servostecker
+// Ein Port mit Opcode 208 im Reiter "OPC" (oder aus RAILCOM_PORTS) liest statt eines Servos ein
+// RailCom-Modul am Servostecker
 // (Signal/+5V/GND, 9600 Baud "R:<lok>:<belegt>") und meldet belegt/frei (OPC_INPUT_REP) und
 // die Lokadresse (OPC_MULTI_SENSE) auf der Adresse, die im GCA50-Dialog für den Port als
 // Eingang eingestellt ist.
@@ -43,18 +44,25 @@ const uint8_t pinMap[NPORTS] = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 const uint8_t SERVO_PORTS = 16;
 
 // ===================== RailCom-Module =====================
-// Ports (1..16), an denen ein RailCom-Modul steckt, höchstens 8. Leer = keine RailCom-Ports.
-// Beispiel für die letzten vier Ports: { 13, 14, 15, 16 }
+// Ein Port liest ein RailCom-Modul, wenn in Rocrail im LocoIO-Dialog, Reiter "OPC", für diesen
+// Port Opcode 208 eingetragen ist (SV51 + 3 * (Port - 1)). Höchstens 8 RailCom-Ports.
+// Zusätzlich können Ports hier fest eingetragen werden, z. B. { 13, 14, 15, 16 }.
 // Diese Ports im GCA50-Dialog als Eingang (Blockmelder) mit der Melderadresse des Abschnitts
 // einrichten. Ein RailCom-Port ist nie Servo, Ausgang oder normaler Eingang.
 const uint8_t RAILCOM_PORTS[] = {};
-const uint8_t RAILCOM_ANZAHL = sizeof(RAILCOM_PORTS);
-static_assert(RAILCOM_ANZAHL <= 8, "höchstens 8 RailCom-Ports (PIO-Zustandsmaschinen)");
+const uint8_t RAILCOM_MAX = 8;  // PIO-Zustandsmaschinen
+static_assert(sizeof(RAILCOM_PORTS) <= RAILCOM_MAX, "höchstens 8 RailCom-Ports");
+const uint8_t OPC_RAILCOM = 0xD0;  // 208 = OPC_MULTI_SENSE, die Transpondermeldung
+const uint8_t OPC_SV_BASE = 51;    // SV51..98: Reiter "OPC" (Opcode, Argument 1, Argument 2) je Port
 
-// Index in RAILCOM_PORTS oder -1
+uint8_t rcPorts[RAILCOM_MAX];  // beim Start festgelegt, Port-Index 0..15
+uint8_t RAILCOM_ANZAHL = 0;
+uint16_t rcMaskeStart = 0;
+
+// Index in rcPorts oder -1
 int8_t railcomIndex(uint8_t n) {
   for (uint8_t i = 0; i < RAILCOM_ANZAHL; i++)
-    if (RAILCOM_PORTS[i] == n + 1) return (int8_t)i;
+    if (rcPorts[i] == n) return (int8_t)i;
   return -1;
 }
 bool isRailComPort(uint8_t n) {
@@ -89,7 +97,7 @@ const uint16_t SERVO_TRAVEL_MS[6] = { 0, 1000, 2000, 4000, 7000, 10000 };
 // SV0 = Version, SV1 = Adresse, SV2 = Subadresse,
 // SV3..SV50 = 16 Ports x (config, value1, value2)
 uint8_t sv[256];
-const uint8_t FW_VERSION = 202;
+const uint8_t FW_VERSION = 203;
 const uint8_t MAGIC = 0xA5;
 bool svDirty = false;
 uint32_t svDirtyMs = 0;
@@ -100,6 +108,31 @@ uint32_t svDirtyMs = 0;
 #define SRV_POS1(n) (sv[SERVO_SV_BASE + 3 * (n)])
 #define SRV_POS2(n) (sv[SERVO_SV_BASE + 1 + 3 * (n)])
 #define SRV_V(n) (sv[SERVO_SV_BASE + 2 + 3 * (n)])
+#define PORT_OPC(n) (sv[OPC_SV_BASE + 3 * (n)])
+
+// RailCom-Ports als Bitmaske (Bit n = Port n+1): fest eingetragene und Opcode 208, höchstens 8
+uint16_t railcomMaske() {
+  uint16_t m = 0;
+  uint8_t anz = 0;
+  for (uint8_t i = 0; i < sizeof(RAILCOM_PORTS); i++)
+    if (RAILCOM_PORTS[i] >= 1 && RAILCOM_PORTS[i] <= NPORTS && !(m & (1u << (RAILCOM_PORTS[i] - 1)))) {
+      m |= 1u << (RAILCOM_PORTS[i] - 1);
+      anz++;
+    }
+  for (uint8_t n = 0; n < NPORTS && anz < RAILCOM_MAX; n++)
+    if (PORT_OPC(n) == OPC_RAILCOM && !(m & (1u << n))) {
+      m |= 1u << n;
+      anz++;
+    }
+  return m;
+}
+
+void railcomPortsFestlegen() {
+  rcMaskeStart = railcomMaske();
+  RAILCOM_ANZAHL = 0;
+  for (uint8_t n = 0; n < NPORTS; n++)
+    if (rcMaskeStart & (1u << n)) rcPorts[RAILCOM_ANZAHL++] = n;
+}
 
 // ===================== LocoNet-Grundlagen =====================
 uint32_t lastRxUs = 0;
@@ -176,6 +209,12 @@ void svSaveIfIdle() {
     for (int i = 0; i < 256; i++) EEPROM.write(1 + i, sv[i]);
     EEPROM.commit();
     svDirty = false;
+    if (railcomMaske() != rcMaskeStart) {  // RailCom-Ports geändert: die PIO beim Neustart neu belegen
+      Serial.println("SVs gespeichert, RailCom-Ports geändert: Neustart");
+      Serial.flush();
+      delay(50);
+      rp2040.reboot();
+    }
     portsInit();  // neue Port-Konfiguration übernehmen
     Serial.println("SVs gespeichert, Ports neu initialisiert");
   }
@@ -580,7 +619,7 @@ void railcomSendLok(uint8_t n, uint16_t lok, bool da) {
 
 void railcomInit() {
   for (uint8_t i = 0; i < RAILCOM_ANZAHL; i++) {
-    uint8_t n = RAILCOM_PORTS[i] - 1;
+    uint8_t n = rcPorts[i];
     rcRx[i] = new SerialPIO(NOPIN, pinMap[n], 64);
     rcRx[i]->begin(9600);
     // Der PC817 im Modul zieht die Leitung nur nach GND. Ruhepegel High kommt vom Pull-up,
@@ -594,7 +633,7 @@ void railcomInit() {
 void railcomService() {
   uint32_t jetzt = millis();
   for (uint8_t i = 0; i < RAILCOM_ANZAHL; i++) {
-    uint8_t n = RAILCOM_PORTS[i] - 1;
+    uint8_t n = rcPorts[i];
     while (rcRx[i]->available()) rcEmpfang[i].zeichen((char)rcRx[i]->read(), jetzt);
     rcEmpfang[i].pruefen(jetzt);
     if (!isUsed(n)) continue;  // ohne Melderadresse nichts melden
@@ -619,7 +658,7 @@ void railcomService() {
 
 void railcomReportAll() {
   for (uint8_t i = 0; i < RAILCOM_ANZAHL; i++) {
-    uint8_t n = RAILCOM_PORTS[i] - 1;
+    uint8_t n = rcPorts[i];
     if (!isUsed(n)) continue;
     railcomSendBelegt(n, rcBelegt[i]);
     if (rcLok[i]) railcomSendLok(n, rcLok[i], true);
@@ -687,6 +726,7 @@ void setup() {
   Serial.println("Start");
 
   svLoad();
+  railcomPortsFestlegen();
   // Zufall für den Sende-Backoff, je Modul verschieden
   randomSeed(((uint32_t)sv[1] << 8 | sv[2]) ^ micros() ^ rp2040.hwrand32());
   Serial1.setPinout(TXPin, RXPin);
